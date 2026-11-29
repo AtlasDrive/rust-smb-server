@@ -92,7 +92,9 @@ pub(crate) async fn dispatch_command(
         Command::Echo => echo::handle(server, conn, hdr, body).await,
         Command::QueryDirectory => query_directory::handle(server, conn, hdr, body).await,
         Command::QueryInfo => query_info::handle(server, conn, hdr, body).await,
-        Command::OplockBreak => oplock_break::handle(server, conn, hdr, body).await,
+        Command::OplockBreak => {
+            return oplock_break::handle(server, conn, hdr, body, retained).await;
+        }
         Command::Cancel => HandlerResponse::err(ntstatus::STATUS_INVALID_PARAMETER),
     };
     Outcome::Done(response)

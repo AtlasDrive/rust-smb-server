@@ -12,7 +12,8 @@
 //! can see another handle's earlier WRITEs do it themselves: a CREATE that
 //! resolves to a file with a busy lane, and a rename or delete SET_INFO,
 //! take a [`Ticket`] on each such lane and wait for it ([`wait_turn`]) off
-//! the reader. A ticket covers the frames queued when it was taken, so
+//! the reader. So does a lease break acknowledgment, for the lanes of the
+//! opens under its lease key. A ticket covers the frames queued when it was taken, so
 //! WRITEs that arrive later do not starve the wait.
 
 use std::collections::HashMap;
@@ -20,14 +21,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Notify, RwLock};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
 use crate::conn::related::file_id_body_offset;
-use crate::conn::state::Connection;
+use crate::conn::state::{Connection, Open};
 use crate::dispatch::{PreparedFrame, run_frame};
+use crate::files::{FileRef, LeaseId};
 use crate::path::{SmbPath, same_path};
 use crate::proto::header::{
     Command, SMB2_FLAGS_ASYNC_COMMAND, SMB2_FLAGS_RELATED_OPERATIONS, SMB2_HEADER_LEN,
@@ -124,17 +126,14 @@ impl LaneRegistry {
     }
 }
 
-/// The tickets of `busy` whose lane belongs to an open of the file that
-/// `names` name, among the opens of trees of `share`. Matches by name: an
-/// open matches when one of the names its file is open under is one of
-/// `names`.
-pub(crate) async fn tickets_named(
+/// The opens of this connection that have a lane in `busy`, each with its
+/// ticket. Only the trees of `share` are walked when it is given. The
+/// registry guards are dropped before the caller reads an open.
+async fn busy_opens(
     conn: &Connection,
-    share: &Arc<ShareBindings>,
-    names: &[SmbPath],
+    share: Option<&Arc<ShareBindings>>,
     busy: Vec<(LaneKey, Ticket)>,
-) -> Vec<Ticket> {
-    let case_sensitive = share.backend.capabilities().case_sensitive;
+) -> Vec<(Arc<RwLock<Open>>, Ticket)> {
     let sessions: Vec<_> = conn.sessions.read().await.values().cloned().collect();
     let mut trees = Vec::new();
     for session in sessions {
@@ -144,7 +143,7 @@ pub(crate) async fn tickets_named(
     let mut candidates = Vec::new();
     for tree in trees {
         let tree = tree.read().await;
-        if !Arc::ptr_eq(&tree.share, share) {
+        if share.is_some_and(|share| !Arc::ptr_eq(&tree.share, share)) {
             continue;
         }
         let opens = tree.opens.read().await;
@@ -158,6 +157,21 @@ pub(crate) async fn tickets_named(
             }
         }
     }
+    candidates
+}
+
+/// The tickets of `busy` whose lane belongs to an open of the file that
+/// `names` name, among the opens of trees of `share`. Matches by name: an
+/// open matches when one of the names its file is open under is one of
+/// `names`.
+pub(crate) async fn tickets_named(
+    conn: &Connection,
+    share: &Arc<ShareBindings>,
+    names: &[SmbPath],
+    busy: Vec<(LaneKey, Ticket)>,
+) -> Vec<Ticket> {
+    let case_sensitive = share.backend.capabilities().case_sensitive;
+    let candidates = busy_opens(conn, Some(share), busy).await;
     let mut tickets = Vec::new();
     for (open, ticket) in candidates {
         let paths = match open.read().await.file.as_ref() {
@@ -169,6 +183,25 @@ pub(crate) async fn tickets_named(
                 .iter()
                 .any(|name| same_path(path, name, case_sensitive))
         }) {
+            tickets.push(ticket);
+        }
+    }
+    tickets
+}
+
+/// The tickets of `busy` whose lane belongs to an open of this connection
+/// that holds `lease`, in any tree. A lane key that happens to equal a
+/// LeaseKey is read as a FileId by `route`, which queues the ack behind that
+/// lane: a stricter order, never a wrong one.
+pub(crate) async fn tickets_leased(
+    conn: &Connection,
+    lease: LeaseId,
+    busy: Vec<(LaneKey, Ticket)>,
+) -> Vec<Ticket> {
+    let mut tickets = Vec::new();
+    for (open, ticket) in busy_opens(conn, None, busy).await {
+        let held = open.read().await.file.as_ref().and_then(FileRef::lease_id);
+        if held == Some(lease) {
             tickets.push(ticket);
         }
     }
