@@ -13,7 +13,8 @@ use crate::backend::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_TEMPORARY, FileInfo, FileTimes, Handle, OpenIntent,
     OpenOptions, ShareBackend, VALID_SET_ATTRIBUTES,
 };
-use crate::conn::pending::{Stop, stopped};
+use crate::conn::lanes::{Ticket, lane_key, tickets_named, wait_turn};
+use crate::conn::pending::{Stop, StopReceiver, stopped};
 use crate::conn::state::{Connection, Open};
 use crate::dispatch::HandlerResponse;
 use crate::ea;
@@ -65,10 +66,68 @@ pub async fn handle(
     body: &[u8],
     retained: usize,
 ) -> Outcome {
+    // A rename or delete comes after the WRITEs other handles of the file
+    // have queued. The wait runs off the reader; without room to wait, the
+    // request goes on unordered.
+    if let Some((file_id, tickets)) = lane_tickets(conn, hdr, body).await
+        && let Some((op, mut stop)) = conn.pending.reserve(hdr, Some(file_id), retained)
+    {
+        let (conn, hdr, body) = (Arc::clone(conn), *hdr, body.to_vec());
+        let work = async move {
+            tokio::select! {
+                biased;
+                why = stopped(&mut stop) => {
+                    if why == Stop::Cancelled {
+                        return HandlerResponse::err(ntstatus::STATUS_CANCELLED);
+                    }
+                }
+                _ = wait_turn(&tickets, &conn) => {}
+            }
+            match set(&conn, &hdr, &body).await {
+                Ok(response) => response,
+                Err((wait, rename)) => {
+                    rename_after_break(&conn, &hdr, wait, rename, &mut stop).await
+                }
+            }
+        };
+        return Outcome::Pending(Pending {
+            op,
+            work: Box::pin(work),
+        });
+    }
     match set(conn, hdr, body).await {
         Ok(response) => Outcome::Done(response),
         Err((wait, rename)) => wait_for_rename(conn, hdr, wait, rename, retained),
     }
+}
+
+/// For a rename or delete of a file with WRITEs queued on another handle:
+/// the FileId of the request and tickets on those lanes. `None` when the
+/// request does not have to wait.
+async fn lane_tickets(
+    conn: &Arc<Connection>,
+    hdr: &Smb2Header,
+    body: &[u8],
+) -> Option<(FileId, Vec<Ticket>)> {
+    let req = SetInfoRequest::parse(body).ok()?;
+    if req.info_type != 1
+        || !matches!(
+            req.file_information_class,
+            ic::FILE_DISPOSITION_INFORMATION | ic::FILE_RENAME_INFORMATION
+        )
+    {
+        return None;
+    }
+    let busy = conn.lanes.busy(Some(lane_key(req.file_id)));
+    if busy.is_empty() {
+        return None;
+    }
+    let tree = lookup_session_tree(conn, hdr).await.ok()?;
+    let open = lookup_open(&tree, req.file_id).await?;
+    let names = open.read().await.file.as_ref()?.open_paths();
+    let share = Arc::clone(&tree.read().await.share);
+    let tickets = tickets_named(conn, &share, &names, busy).await;
+    (!tickets.is_empty()).then_some((req.file_id, tickets))
 }
 
 /// Applies the SET_INFO request, or returns the rename that has to wait for
@@ -368,38 +427,47 @@ fn wait_for_rename(
         ));
     };
     let (conn, hdr) = (Arc::clone(conn), *hdr);
-    // The wait ends when the break completes, which its acknowledgment
-    // timer bounds. A wait that runs out with nothing changed on the
-    // target, or one that outlasts [`MAX_BREAK_WAIT`], fails the rename.
-    let work = async move {
-        let give_up = tokio::time::Instant::now() + MAX_BREAK_WAIT;
-        let mut wait = wait;
-        loop {
-            let changed = tokio::select! {
-                biased;
-                why = stopped(&mut stop) => {
-                    if why == Stop::Cancelled {
-                        return HandlerResponse::err(ntstatus::STATUS_CANCELLED);
-                    }
-                    true
-                }
-                changed = wait.changed() => changed,
-                () = tokio::time::sleep_until(give_up) => false,
-            };
-            match rename_attempt(&conn, &hdr, &rename, Stage::AfterHandleBreak).await {
-                Renamed::Done(Ok(())) => return set_info_ok(),
-                Renamed::Done(Err(status)) => return HandlerResponse::err(status),
-                Renamed::Wait(_) if !changed => {
-                    return HandlerResponse::err(ntstatus::STATUS_ACCESS_DENIED);
-                }
-                Renamed::Wait(next) => wait = next,
-            }
-        }
-    };
+    let work = async move { rename_after_break(&conn, &hdr, wait, rename, &mut stop).await };
     Outcome::Pending(Pending {
         op,
         work: Box::pin(work),
     })
+}
+
+/// Retries a rename each time the lease break it waits for makes progress.
+/// The wait ends when the break completes, which its acknowledgment timer
+/// bounds. A wait that runs out with nothing changed on the target, or one
+/// that outlasts [`MAX_BREAK_WAIT`], fails the rename.
+async fn rename_after_break(
+    conn: &Arc<Connection>,
+    hdr: &Smb2Header,
+    wait: BreakWait,
+    rename: Rename,
+    stop: &mut StopReceiver,
+) -> HandlerResponse {
+    let give_up = tokio::time::Instant::now() + MAX_BREAK_WAIT;
+    let mut wait = wait;
+    loop {
+        let changed = tokio::select! {
+            biased;
+            why = stopped(stop) => {
+                if why == Stop::Cancelled {
+                    return HandlerResponse::err(ntstatus::STATUS_CANCELLED);
+                }
+                true
+            }
+            changed = wait.changed() => changed,
+            () = tokio::time::sleep_until(give_up) => false,
+        };
+        match rename_attempt(conn, hdr, &rename, Stage::AfterHandleBreak).await {
+            Renamed::Done(Ok(())) => return set_info_ok(),
+            Renamed::Done(Err(status)) => return HandlerResponse::err(status),
+            Renamed::Wait(_) if !changed => {
+                return HandlerResponse::err(ntstatus::STATUS_ACCESS_DENIED);
+            }
+            Renamed::Wait(next) => wait = next,
+        }
+    }
 }
 
 fn set_info_ok() -> HandlerResponse {

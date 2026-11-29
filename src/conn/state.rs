@@ -117,6 +117,10 @@ pub struct Connection {
     /// Whole-file copies of a connection take turns: one permit, held while
     /// a copy copies a piece, empties its target or flushes it.
     pub(crate) copy_turn: Semaphore,
+
+    /// The lanes with WRITEs queued, for the handlers that order a request
+    /// behind another handle's writes.
+    pub(crate) lanes: crate::conn::lanes::LaneRegistry,
 }
 
 impl Connection {
@@ -148,6 +152,7 @@ impl Connection {
             aapl_read_dir_attr: AtomicBool::new(false),
             aapl_copyfile: AtomicBool::new(false),
             copy_turn: Semaphore::new(1),
+            lanes: crate::conn::lanes::LaneRegistry::default(),
         }
     }
 

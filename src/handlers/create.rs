@@ -29,6 +29,7 @@ use crate::backend::{
     FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FileInfo,
     FileTimes, Handle, OpenAction, OpenIntent, OpenOptions, VALID_SET_ATTRIBUTES,
 };
+use crate::conn::lanes::{tickets_named, wait_turn};
 use crate::conn::pending::{Stop, StopReceiver, stopped};
 use crate::conn::state::{Connection, Open};
 use crate::dispatch::HandlerResponse;
@@ -862,6 +863,48 @@ pub async fn handle(
             .create_guid_in_use(client, request.create_guid)
         {
             return Outcome::Done(HandlerResponse::err(ntstatus::STATUS_DUPLICATE_OBJECTID));
+        }
+    }
+    // The WRITEs other handles of this file have queued come first, so the
+    // open sees their data. The wait runs off the reader.
+    let busy = conn.lanes.busy(None);
+    if !busy.is_empty()
+        && let Ok(tree) = lookup_tree(conn, place.session_id, place.tree_id).await
+    {
+        let share = Arc::clone(&tree.read().await.share);
+        let tickets = tickets_named(conn, &share, std::slice::from_ref(&args.path), busy).await;
+        // Without room to wait, the open goes on unordered.
+        if !tickets.is_empty()
+            && let Some((op, mut stop)) = conn.pending.reserve(hdr, None, retained)
+        {
+            let (server, conn) = (Arc::clone(server), Arc::clone(conn));
+            let work = async move {
+                tokio::select! {
+                    biased;
+                    why = stopped(&mut stop) => {
+                        if why == Stop::Cancelled {
+                            return HandlerResponse::err(ntstatus::STATUS_CANCELLED);
+                        }
+                    }
+                    _ = wait_turn(&tickets, &conn) => {}
+                }
+                match attempt(&server, &conn, place, &args, Stage::Start).await {
+                    Step::Opened(opened) => opened.respond(&server, &conn, &args),
+                    Step::Failed(status) => HandlerResponse::err(status),
+                    Step::Wait(wait, stage) => {
+                        match wait_for_open(&server, &conn, place, &args, wait, stage, &mut stop)
+                            .await
+                        {
+                            Ok(opened) => opened.respond(&server, &conn, &args),
+                            Err(status) => HandlerResponse::err(status),
+                        }
+                    }
+                }
+            };
+            return Outcome::Pending(Pending {
+                op,
+                work: Box::pin(work),
+            });
         }
     }
     let (wait, stage) = match attempt(server, conn, place, &args, Stage::Start).await {

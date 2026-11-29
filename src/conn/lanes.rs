@@ -8,33 +8,64 @@
 //! it, so MessageIds are used in arrival order whichever way it goes.
 //!
 //! The lane key is the raw FileId of the request. Two handles of one file
-//! have different keys, so they do not order against each other.
+//! have different keys, so `route` does not order them. The handlers that
+//! can see another handle's earlier WRITEs do it themselves: a CREATE that
+//! resolves to a file with a busy lane, and a rename or delete SET_INFO,
+//! take a [`Ticket`] on each such lane and wait for it ([`wait_turn`]) off
+//! the reader. A ticket covers the frames queued when it was taken, so
+//! WRITEs that arrive later do not starve the wait.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinSet;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::conn::related::file_id_body_offset;
 use crate::conn::state::Connection;
 use crate::dispatch::{PreparedFrame, run_frame};
+use crate::path::{SmbPath, same_path};
 use crate::proto::header::{
     Command, SMB2_FLAGS_ASYNC_COMMAND, SMB2_FLAGS_RELATED_OPERATIONS, SMB2_HEADER_LEN,
 };
-use crate::server::ServerState;
+use crate::proto::messages::FileId;
+use crate::server::{ServerState, ShareBindings};
 
-type LaneKey = [u8; 16];
+pub(crate) type LaneKey = [u8; 16];
+
+/// The longest a handler waits for another handle's lane. A lane holds at
+/// most the credit cap of WRITEs, so this is only reached when the backend
+/// is stuck; the request then goes on unordered, which is legal because
+/// the earlier WRITEs are still unanswered.
+pub(crate) const MAX_LANE_WAIT: Duration = Duration::from_secs(4);
+
+tokio::task_local! {
+    /// The lane the running frame was queued on.
+    static CURRENT_LANE: LaneKey;
+}
+
+/// The lane key of a FileId: its raw wire bytes.
+pub(crate) fn lane_key(id: FileId) -> LaneKey {
+    let mut key = [0; 16];
+    key[..8].copy_from_slice(&id.persistent.to_le_bytes());
+    key[8..].copy_from_slice(&id.volatile.to_le_bytes());
+    key
+}
 
 /// What the lane has queued and not yet answered.
 #[derive(Default)]
 pub(crate) struct LaneState {
     /// Frames queued or running.
     depth: AtomicUsize,
+    /// Frames ever queued.
+    queued: AtomicU64,
+    /// Frames ever answered. A lane answers its frames in the order they
+    /// were queued.
+    answered: AtomicU64,
     /// Woken when `depth` reaches 0.
     idle: Notify,
 }
@@ -42,6 +73,135 @@ pub(crate) struct LaneState {
 struct Lane {
     tx: UnboundedSender<PreparedFrame<'static>>,
     state: Arc<LaneState>,
+}
+
+/// The frames a lane had queued at some moment.
+#[derive(Clone)]
+pub(crate) struct Ticket {
+    state: Arc<LaneState>,
+    upto: u64,
+}
+
+impl Ticket {
+    /// True once the lane has answered every frame the ticket covers.
+    pub(crate) fn done(&self) -> bool {
+        self.state.answered.load(Ordering::SeqCst) >= self.upto
+            || self.state.depth.load(Ordering::SeqCst) == 0
+    }
+}
+
+/// The busy lanes of a connection, readable from the handlers. [`Lanes`]
+/// itself lives in the reader.
+#[derive(Default)]
+pub(crate) struct LaneRegistry {
+    map: Mutex<HashMap<LaneKey, Arc<LaneState>>>,
+}
+
+impl LaneRegistry {
+    fn insert(&self, key: LaneKey, state: Arc<LaneState>) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, s| s.depth.load(Ordering::SeqCst) != 0);
+        map.insert(key, state);
+    }
+
+    /// Tickets on every busy lane but `own` and the lane the calling frame
+    /// runs on, which orders the caller already (waiting for it would be
+    /// waiting for itself).
+    pub(crate) fn busy(&self, own: Option<LaneKey>) -> Vec<(LaneKey, Ticket)> {
+        let current = CURRENT_LANE.try_with(|k| *k).ok();
+        let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter(|(key, _)| Some(**key) != own && Some(**key) != current)
+            .filter(|(_, state)| state.depth.load(Ordering::SeqCst) != 0)
+            .map(|(key, state)| {
+                let ticket = Ticket {
+                    state: Arc::clone(state),
+                    upto: state.queued.load(Ordering::SeqCst),
+                };
+                (*key, ticket)
+            })
+            .collect()
+    }
+}
+
+/// The tickets of `busy` whose lane belongs to an open of the file that
+/// `names` name, among the opens of trees of `share`. Matches by name: an
+/// open matches when one of the names its file is open under is one of
+/// `names`.
+pub(crate) async fn tickets_named(
+    conn: &Connection,
+    share: &Arc<ShareBindings>,
+    names: &[SmbPath],
+    busy: Vec<(LaneKey, Ticket)>,
+) -> Vec<Ticket> {
+    let case_sensitive = share.backend.capabilities().case_sensitive;
+    let sessions: Vec<_> = conn.sessions.read().await.values().cloned().collect();
+    let mut trees = Vec::new();
+    for session in sessions {
+        let session = session.read().await;
+        trees.extend(session.trees.read().await.values().cloned());
+    }
+    let mut candidates = Vec::new();
+    for tree in trees {
+        let tree = tree.read().await;
+        if !Arc::ptr_eq(&tree.share, share) {
+            continue;
+        }
+        let opens = tree.opens.read().await;
+        for (key, ticket) in &busy {
+            let id = FileId::new(
+                u64::from_le_bytes(key[..8].try_into().expect("8 bytes")),
+                u64::from_le_bytes(key[8..].try_into().expect("8 bytes")),
+            );
+            if let Some(open) = opens.get(&id) {
+                candidates.push((Arc::clone(open), ticket.clone()));
+            }
+        }
+    }
+    let mut tickets = Vec::new();
+    for (open, ticket) in candidates {
+        let paths = match open.read().await.file.as_ref() {
+            Some(file) => file.open_paths(),
+            None => continue,
+        };
+        if paths.iter().any(|path| {
+            names
+                .iter()
+                .any(|name| same_path(path, name, case_sensitive))
+        }) {
+            tickets.push(ticket);
+        }
+    }
+    tickets
+}
+
+/// Waits until every ticket is done, for at most [`MAX_LANE_WAIT`]. False
+/// when the wait gave up or the connection was killed.
+pub(crate) async fn wait_turn(tickets: &[Ticket], conn: &Connection) -> bool {
+    let all = async {
+        for ticket in tickets {
+            loop {
+                let idle = ticket.state.idle.notified();
+                tokio::pin!(idle);
+                idle.as_mut().enable();
+                if ticket.done() {
+                    break;
+                }
+                tokio::select! {
+                    _ = idle => {}
+                    _ = conn.outbound.killed() => return false,
+                }
+            }
+        }
+        true
+    };
+    match tokio::time::timeout(MAX_LANE_WAIT, all).await {
+        Ok(done) => done,
+        Err(_) => {
+            warn!("lane wait ran out; the request goes on unordered");
+            false
+        }
+    }
 }
 
 /// Where the reader sends a prepared frame.
@@ -151,14 +311,17 @@ impl Lanes {
         let lane = self.map.entry(key).or_insert_with(|| {
             let (tx, rx) = unbounded_channel();
             let state = Arc::new(LaneState::default());
+            conn.lanes.insert(key, Arc::clone(&state));
             self.tasks.spawn(lane_task(
                 rx,
+                key,
                 Arc::clone(&state),
                 Arc::clone(server),
                 Arc::clone(conn),
             ));
             Lane { tx, state }
         });
+        lane.state.queued.fetch_add(1, Ordering::SeqCst);
         lane.state.depth.fetch_add(1, Ordering::SeqCst);
         lane.tx.send(p).map_err(|_| ())
     }
@@ -200,12 +363,13 @@ pub(crate) async fn wait_idle(states: &[Arc<LaneState>], conn: &Connection) -> b
 /// Runs the frames queued on one lane, in order, and sends their replies.
 async fn lane_task(
     mut rx: UnboundedReceiver<PreparedFrame<'static>>,
+    key: LaneKey,
     state: Arc<LaneState>,
     server: Arc<ServerState>,
     conn: Arc<Connection>,
 ) {
     while let Some(p) = rx.recv().await {
-        let out = run_frame(&server, &conn, p).await;
+        let out = CURRENT_LANE.scope(key, run_frame(&server, &conn, p)).await;
         if conn.disconnect_requested() {
             conn.outbound.kill();
             break;
@@ -222,9 +386,10 @@ async fn lane_task(
                     .spawn(continuation.run(Arc::clone(&server), Arc::clone(&conn)));
             }
         }
-        if state.depth.fetch_sub(1, Ordering::SeqCst) == 1 {
-            state.idle.notify_waiters();
-        }
+        state.answered.fetch_add(1, Ordering::SeqCst);
+        state.depth.fetch_sub(1, Ordering::SeqCst);
+        // A ticket can be done before the lane is idle.
+        state.idle.notify_waiters();
     }
     // Whatever is still queued will not run: let waiters go.
     state.depth.store(0, Ordering::SeqCst);
