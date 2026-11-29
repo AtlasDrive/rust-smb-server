@@ -19,9 +19,14 @@ const PARK_LIMIT: Duration = Duration::from_secs(30);
 /// One backend call a test checks the order of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rec {
-    Write { name: String, offset: u64 },
+    Write {
+        name: String,
+        offset: u64,
+    },
     Flush(String),
     Close(String),
+    /// A write dropped before it returned (aborted while parked or running).
+    Cut(String),
 }
 
 /// Permits for the parked writes and the log of what the backend saw.
@@ -114,11 +119,41 @@ impl GatedHandle {
         permit.forget();
     }
 
+    /// Records a `Cut` if dropped before [`CutGuard::disarm`].
+    fn guard(&self) -> CutGuard {
+        CutGuard {
+            gate: Arc::clone(&self.gate),
+            name: self.name.clone(),
+            armed: true,
+        }
+    }
+
     fn wrote(&self, offset: u64) {
         self.gate.record(Rec::Write {
             name: self.name.clone(),
             offset,
         });
+    }
+}
+
+/// Notes a write that was dropped before it returned.
+struct CutGuard {
+    gate: Arc<Gate>,
+    name: String,
+    armed: bool,
+}
+
+impl CutGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CutGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.record(Rec::Cut(std::mem::take(&mut self.name)));
+        }
     }
 }
 
@@ -129,15 +164,19 @@ impl Handle for GatedHandle {
     }
 
     async fn write(&self, offset: u64, data: &[u8]) -> SmbResult<u32> {
+        let mut guard = self.guard();
         self.park().await;
         let written = self.inner.write(offset, data).await;
+        guard.disarm();
         self.wrote(offset);
         written
     }
 
     async fn write_owned(&self, offset: u64, data: Vec<u8>) -> SmbResult<u32> {
+        let mut guard = self.guard();
         self.park().await;
         let written = self.inner.write_owned(offset, data).await;
+        guard.disarm();
         self.wrote(offset);
         written
     }
