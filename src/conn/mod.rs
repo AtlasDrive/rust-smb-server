@@ -36,6 +36,8 @@ pub async fn connection_loop(
         server.config.max_write_size,
     );
     conn.peer_addr = Some(peer);
+    conn.credits =
+        std::sync::Mutex::new(credits::CreditWindow::new(server.config.limits.max_credits));
     let conn = Arc::new(conn);
     let conn_id = server.active_connections.register(&conn).await;
     let (tx, rx) = writer::response_queue();
