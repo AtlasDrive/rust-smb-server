@@ -6,6 +6,7 @@ pub mod auth;
 pub mod client;
 pub mod crypto;
 pub mod durable;
+pub mod gated;
 pub mod instances;
 pub mod lease;
 pub mod notify;

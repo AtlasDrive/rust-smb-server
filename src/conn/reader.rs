@@ -1,6 +1,8 @@
 //! Per-connection frame reader: pulls bytes off the socket, frames them,
-//! hands each frame to the dispatcher.
+//! hands each frame to the dispatcher or, for a WRITE, to the lane of its
+//! file.
 
+use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -11,8 +13,10 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tracing::{debug, error, info};
 
+use crate::conn::lanes::{Lanes, Route, wait_idle};
 use crate::conn::limits::max_request_frame;
 use crate::conn::state::Connection;
+use crate::dispatch::{prepare_frame, run_frame};
 use crate::server::ServerState;
 
 /// Reads the rest of a frame whose first `filled` prefix bytes are already
@@ -69,14 +73,30 @@ async fn has_open_files(conn: &Connection) -> bool {
     false
 }
 
-/// Read frames and dispatch them one at a time, in arrival order, sending
-/// each response to the writer. Returns between frames once the server
-/// shuts down; a frame that has started to arrive is still answered.
+/// Read frames and prepare them one at a time, in arrival order, so their
+/// MessageIds are used in order. A WRITE, and any frame that touches a file
+/// with frames queued, runs on that file's lane; the rest run here. Each
+/// response goes to the writer. Returns between frames once the server
+/// shuts down; a frame that has started to arrive is still answered, and
+/// so are the frames queued on lanes, within the I/O timeout.
 pub async fn reader_task(
-    mut reader: ReadHalf<TcpStream>,
+    reader: ReadHalf<TcpStream>,
     server: Arc<ServerState>,
     conn: Arc<Connection>,
     tx: crate::conn::writer::ResponseQueue,
+) -> io::Result<()> {
+    let mut lanes = Lanes::new();
+    let result = read_loop(reader, &server, &conn, &tx, &mut lanes).await;
+    lanes.shutdown(server.config.limits.io_timeout).await;
+    result
+}
+
+async fn read_loop(
+    mut reader: ReadHalf<TcpStream>,
+    server: &Arc<ServerState>,
+    conn: &Arc<Connection>,
+    tx: &crate::conn::writer::ResponseQueue,
+    lanes: &mut Lanes,
 ) -> io::Result<()> {
     let limits = &server.config.limits;
     // Until a session exists this is the handshake deadline; after that it
@@ -105,7 +125,11 @@ pub async fn reader_task(
                 return Ok(());
             }
             _ = conn.outbound.killed() => {
+                if conn.disconnect_requested() {
+                    debug!("closing connection without a reply");
+                } else {
                 info!("client stopped reading lease breaks; closing connection");
+                }
                 return Ok(());
             }
             _ = tokio::time::sleep_until(deadline) => {
@@ -113,7 +137,7 @@ pub async fn reader_task(
                     info!("no session established in time; closing connection");
                     return Ok(());
                 }
-                if !has_open_files(&conn).await {
+                if !has_open_files(conn).await {
                     info!("closing idle connection");
                     return Ok(());
                 }
@@ -127,7 +151,7 @@ pub async fn reader_task(
                 return Ok(());
             }
             Ok(filled) => {
-                let rest = read_frame_rest(&mut reader, &conn, &mut prefix, filled);
+                let rest = read_frame_rest(&mut reader, conn, &mut prefix, filled);
                 match tokio::time::timeout(limits.io_timeout, rest).await {
                     Ok(frame) => frame,
                     Err(_) => Err(io::Error::new(
@@ -145,8 +169,29 @@ pub async fn reader_task(
                 return Err(e);
             }
         };
-        let response = crate::dispatch::dispatch_frame(&server, &conn, &frame).await;
-        if conn.disconnect_requested() {
+        let mut queued = false;
+        let response = match prepare_frame(server, conn, Cow::Owned(frame)).await {
+            Ok(prepared) => match lanes.route(&prepared) {
+                Route::Queue(key) => {
+                    if lanes.enqueue(key, prepared, server, conn).is_err() {
+                        debug!("lane closed; reader exiting");
+                        return Ok(());
+                    }
+                    queued = true;
+                    None
+                }
+                Route::WaitThenInline(states) => {
+                    if !wait_idle(&states, conn).await {
+                        debug!("connection killed while lanes drained; reader exiting");
+                        return Ok(());
+                    }
+                    run_frame(server, conn, prepared).await
+                }
+                Route::Inline => run_frame(server, conn, prepared).await,
+            },
+            Err(reply) => reply,
+        };
+        if !queued && conn.disconnect_requested() {
             debug!("closing connection without a reply");
             return Ok(());
         }
@@ -161,7 +206,7 @@ pub async fn reader_task(
             // it.
             if let Some(continuation) = out.continuation {
                 conn.pending
-                    .spawn(continuation.run(Arc::clone(&server), Arc::clone(&conn)));
+                    .spawn(continuation.run(Arc::clone(server), Arc::clone(conn)));
             }
         }
         has_session = has_session || !conn.sessions.read().await.is_empty();
