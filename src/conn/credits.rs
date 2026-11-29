@@ -3,15 +3,15 @@
 
 use std::collections::VecDeque;
 
-/// Most credits a client holds at once. Some clients stop sending once a
-/// MessageId is more than their credit count past their oldest unanswered
-/// request, so this also bounds the requests that can follow one that takes a
-/// long time to answer.
-pub const MAX_CREDITS: u64 = 8192;
+/// Default for the most credits a client holds at once. Some clients stop
+/// sending once a MessageId is more than their credit count past their oldest
+/// unanswered request, so the cap also bounds the requests that can follow one
+/// that takes a long time to answer.
+pub const DEFAULT_MAX_CREDITS: u64 = 8192;
 
 /// The MessageIds a client may use: each id from `low` up to
 /// `low + received.len()` that has not been received yet, with `received`
-/// holding at most `2 * MAX_CREDITS` entries. A new connection may use only
+/// holding at most twice the credit cap. A new connection may use only
 /// id 0.
 pub struct CreditWindow {
     low: u64,
@@ -20,11 +20,16 @@ pub struct CreditWindow {
     received: VecDeque<bool>,
     /// Ids in the window not yet received: the client's credits.
     available: u64,
+    /// Most credits the client holds at once.
+    max: u64,
 }
 
 impl CreditWindow {
-    pub fn new() -> Self {
+    /// A window that grants a client at most `max` credits at once (at
+    /// least 1).
+    pub fn new(max: u64) -> Self {
         Self {
+            max: max.max(1),
             low: 0,
             received: VecDeque::from([false]),
             available: 1,
@@ -60,14 +65,14 @@ impl CreditWindow {
     }
 
     /// Credits for one response, added to the window. Grants what the
-    /// client asked for while it holds at most [`MAX_CREDITS`] and the
+    /// client asked for while it holds at most the cap and the
     /// window spans at most twice that, and at least one when the client
     /// would otherwise hold none or `at_least_one` is set (NEGOTIATE).
     pub fn grant(&mut self, requested: u16, at_least_one: bool) -> u16 {
         let span = self.received.len() as u64;
         let mut granted = u64::from(requested)
-            .min(MAX_CREDITS.saturating_sub(self.available))
-            .min((2 * MAX_CREDITS).saturating_sub(span));
+            .min(self.max.saturating_sub(self.available))
+            .min(self.max.saturating_mul(2).saturating_sub(span));
         if granted == 0 && (self.available == 0 || at_least_one) {
             granted = 1;
         }
@@ -83,7 +88,7 @@ impl CreditWindow {
 
 impl Default for CreditWindow {
     fn default() -> Self {
-        Self::new()
+        Self::new(DEFAULT_MAX_CREDITS)
     }
 }
 
@@ -108,7 +113,7 @@ mod tests {
 
     #[test]
     fn starts_with_message_id_zero_only() {
-        let mut w = CreditWindow::new();
+        let mut w = CreditWindow::default();
         assert!(!w.consume(1, 1));
         assert!(w.consume(0, 1));
         assert!(!w.consume(0, 1), "replayed id");
@@ -116,7 +121,7 @@ mod tests {
 
     #[test]
     fn ids_are_used_once_in_any_order() {
-        let mut w = CreditWindow::new();
+        let mut w = CreditWindow::default();
         assert!(w.consume(0, 1));
         assert_eq!(w.grant(3, false), 3);
         assert!(w.consume(3, 1));
@@ -128,7 +133,7 @@ mod tests {
 
     #[test]
     fn multi_credit_requests_take_a_range() {
-        let mut w = CreditWindow::new();
+        let mut w = CreditWindow::default();
         assert!(w.consume(0, 1));
         assert_eq!(w.grant(16, false), 16);
         assert!(!w.consume(1, 17));
@@ -139,35 +144,52 @@ mod tests {
 
     #[test]
     fn grants_keep_the_client_between_one_and_the_maximum() {
-        let mut w = CreditWindow::new();
+        let mut w = CreditWindow::default();
         assert!(w.consume(0, 1));
         assert_eq!(w.grant(0, false), 1, "never down to zero");
         assert!(w.consume(1, 1));
         assert_eq!(w.grant(0, true), 1, "NEGOTIATE gets one");
         assert_eq!(w.grant(0, true), 1);
-        assert_eq!(w.grant(u16::MAX, false), (MAX_CREDITS - 2) as u16);
+        assert_eq!(w.grant(u16::MAX, false), (DEFAULT_MAX_CREDITS - 2) as u16);
         assert_eq!(w.grant(1, false), 0, "already at the maximum");
     }
 
     #[test]
     fn an_unused_id_stops_the_window_growing() {
-        let mut w = CreditWindow::new();
+        let mut w = CreditWindow::default();
         assert!(w.consume(0, 1));
         w.grant(64, false);
         // The client never sends id 1; the window cannot span more than
-        // 2 * MAX_CREDITS ids from it.
+        // 2 * DEFAULT_MAX_CREDITS ids from it.
         let mut next = 2;
-        for _ in 0..4 * MAX_CREDITS {
+        for _ in 0..4 * DEFAULT_MAX_CREDITS {
             if !w.consume(next, 1) {
                 break;
             }
             next += 1;
             w.grant(64, false);
         }
-        assert_eq!(next, 2 * MAX_CREDITS + 1);
-        assert!(w.received.len() as u64 <= 2 * MAX_CREDITS);
+        assert_eq!(next, 2 * DEFAULT_MAX_CREDITS + 1);
+        assert!(w.received.len() as u64 <= 2 * DEFAULT_MAX_CREDITS);
         assert!(w.consume(1, 1));
         assert!(w.grant(64, false) > 0);
+    }
+
+    #[test]
+    fn grants_stop_at_the_configured_cap() {
+        let mut w = CreditWindow::new(512);
+        assert!(w.consume(0, 1));
+        assert_eq!(w.grant(u16::MAX, false), 512);
+        assert_eq!(w.grant(u16::MAX, false), 0, "at the cap");
+        // The client never sends id 1; the window cannot span more than
+        // twice the cap.
+        let mut next = 2;
+        while w.consume(next, 1) {
+            next += 1;
+            w.grant(64, false);
+        }
+        assert_eq!(next, 2 * 512 + 1);
+        assert!(w.received.len() <= 1024);
     }
 
     #[test]

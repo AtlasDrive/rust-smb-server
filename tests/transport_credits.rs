@@ -108,3 +108,26 @@ async fn credit_charge_must_cover_the_payload() {
     assert_eq!(hdr.channel_sequence_status, 0);
     handle.abort();
 }
+
+#[tokio::test]
+async fn a_configured_cap_bounds_the_credits_held() {
+    let (addr, handle) = start_server(SmbServer::builder().max_credits(512)).await;
+    let mut s = connect_negotiated(addr).await;
+    // NEGOTIATE's one credit paid for SESSION_SETUP; from there the client
+    // holds the grants minus the ids used. This count can only fall short of
+    // what the server counts, never exceed it.
+    let mut held = u64::from(common::transport::begin_session_setup(&mut s, 1, 64).await);
+    let first = echo(&mut s, 2, u16::MAX).await;
+    held += u64::from(first) - 1;
+    assert!(
+        (300..512).contains(&first),
+        "a request for 65535 is cut to the cap, got {first}"
+    );
+    for message_id in 3..12 {
+        let granted = echo(&mut s, message_id, u16::MAX).await;
+        held += u64::from(granted) - 1;
+        assert!(granted <= 1, "at the cap, ECHO {message_id} got {granted}");
+        assert!(held <= 512, "held {held} credits after ECHO {message_id}");
+    }
+    handle.abort();
+}

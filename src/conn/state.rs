@@ -135,7 +135,7 @@ impl Connection {
             session_preauth: RwLock::new(HashMap::new()),
             disconnect: AtomicBool::new(false),
             closing: AtomicBool::new(false),
-            credits: Mutex::new(crate::conn::credits::CreditWindow::new()),
+            credits: Mutex::new(crate::conn::credits::CreditWindow::default()),
             pending_auth_started: Mutex::new(HashMap::new()),
             client_negotiate: Mutex::new(None),
             logon_failures: AtomicU32::new(0),

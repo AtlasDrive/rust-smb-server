@@ -505,6 +505,16 @@ impl SmbServerBuilder {
         self
     }
 
+    /// Most credits a client holds at once. This bounds how many requests
+    /// can follow one that takes a long time to answer, since some clients
+    /// stop sending once a MessageId is more than their credit count past
+    /// their oldest unanswered request. Values below 1 count as 1. Defaults
+    /// to 8192.
+    pub fn max_credits(mut self, credits: u64) -> Self {
+        self.limits.max_credits = credits;
+        self
+    }
+
     /// Time a new connection has to establish a session, and each
     /// SESSION_SETUP exchange has to finish. A connection still without a
     /// session at the deadline is closed, and an unfinished exchange is

@@ -64,6 +64,9 @@ pub struct Limits {
     pub durable_handle_timeout: Duration,
     /// Most durable opens kept at once, counting every client together.
     pub max_disconnected_opens: usize,
+    /// Most credits a client holds at once. Also bounds the requests that
+    /// can follow one that takes a long time to answer.
+    pub max_credits: u64,
 }
 
 impl Default for Limits {
@@ -76,6 +79,7 @@ impl Default for Limits {
             tcp_keepalive: Some(Duration::from_secs(60)),
             durable_handle_timeout: crate::files::DEFAULT_DURABLE_HANDLE_TIMEOUT,
             max_disconnected_opens: crate::files::DEFAULT_MAX_DISCONNECTED_OPENS,
+            max_credits: crate::conn::credits::DEFAULT_MAX_CREDITS,
         }
     }
 }
