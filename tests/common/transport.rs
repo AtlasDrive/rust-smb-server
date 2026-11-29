@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use smb_server::ntstatus::STATUS_MORE_PROCESSING_REQUIRED;
 use smb_server::wire::header::{Command, Smb2Header};
-use smb_server::wire::messages::{CreateResponse, FileId, ReadRequest};
+use smb_server::wire::messages::{CloseRequest, CreateResponse, FileId, FlushRequest, ReadRequest};
 use smb_server::{LocalFsBackend, Share, SmbServer, SmbServerBuilder};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::auth::ntlm_negotiate;
-use super::client::{Create, FILE_GENERIC_READ, FILE_OPEN_IF};
+use super::client::{Create, FILE_GENERIC_READ, FILE_OPEN_IF, write_request};
 use super::{
     NTLM_NEGOTIATE_FLAGS, anonymous_session_setup, build_header, framed, message, negotiate,
     negotiate_body, parse_response_header, session_setup_body, tree_connect, try_read_frame,
@@ -198,6 +198,82 @@ pub async fn assert_closed(s: &mut TcpStream, within: Duration) {
             ),
             "unexpected error {e}"
         ),
+    }
+}
+
+/// CREATE body opening the existing `name` for reading and writing.
+pub fn rw_create_body(name: &str) -> Vec<u8> {
+    Create {
+        name,
+        ..Create::default()
+    }
+    .body()
+}
+
+/// WRITE body putting `data` at `offset`.
+pub fn write_body(file_id: FileId, offset: u64, data: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    write_request(file_id, offset, data)
+        .write_to(&mut body)
+        .expect("write");
+    body
+}
+
+/// FLUSH body.
+pub fn flush_body(file_id: FileId) -> Vec<u8> {
+    let mut body = Vec::new();
+    FlushRequest::new(file_id.persistent, file_id.volatile)
+        .write_to(&mut body)
+        .expect("flush");
+    body
+}
+
+/// CLOSE body.
+pub fn close_body(file_id: FileId) -> Vec<u8> {
+    let mut body = Vec::new();
+    CloseRequest {
+        structure_size: 24,
+        flags: 0,
+        reserved: 0,
+        file_id,
+    }
+    .write_to(&mut body)
+    .expect("close");
+    body
+}
+
+/// Opens the existing `name` for reading and writing and returns its
+/// FileId.
+pub async fn open_rw(
+    s: &mut TcpStream,
+    message_id: u64,
+    session_id: u64,
+    tree_id: u32,
+    name: &str,
+) -> FileId {
+    let hdr = build_header(Command::Create, message_id, session_id, tree_id);
+    s.write_all(&framed(&message(&hdr, &rw_create_body(name))))
+        .await
+        .expect("write");
+    let (hdr, frame) = read_response(s).await;
+    assert_eq!(hdr.channel_sequence_status, 0, "CREATE status");
+    CreateResponse::parse(&frame[64..])
+        .expect("create response")
+        .file_id
+}
+
+/// Sends an ECHO with `message_id` and reads responses until its own
+/// arrives. Returns the ones that came before it: empty when nothing was
+/// held back behind the ECHO's turn.
+pub async fn settle(s: &mut TcpStream, message_id: u64) -> Vec<(Smb2Header, Vec<u8>)> {
+    s.write_all(&echo(message_id)).await.expect("write");
+    let mut before = Vec::new();
+    loop {
+        let (hdr, frame) = read_response(s).await;
+        if hdr.command == Command::Echo && hdr.message_id == message_id {
+            return before;
+        }
+        before.push((hdr, frame));
     }
 }
 

@@ -301,39 +301,78 @@ impl Continuation {
 
 /// Top-level frame dispatch. Returns the frame to push into the writer
 /// channel, or `None` if the request elicits no response (CANCEL).
+///
+/// The reader prepares and runs frames itself; this joins the two for tests
+/// and the fuzz targets.
+#[cfg(any(test, fuzzing))]
 pub(crate) async fn dispatch_frame(
     server: &Arc<ServerState>,
     conn: &Arc<Connection>,
     frame: &[u8],
 ) -> Option<Outgoing> {
+    match prepare_frame(server, conn, Cow::Borrowed(frame)).await {
+        Ok(prepared) => run_frame(server, conn, prepared).await,
+        Err(reply) => reply,
+    }
+}
+
+/// A frame that is decrypted and split, whose MessageIds are consumed and
+/// whose requests have not run.
+pub(crate) struct PreparedFrame<'a> {
+    frame: Cow<'a, [u8]>,
+    transform: Option<(u64, Arc<SessionCipher>)>,
+    requests: Vec<chain::Request>,
+}
+
+impl PreparedFrame<'_> {
+    /// The requests of the frame, in order.
+    pub(crate) fn requests(&self) -> &[chain::Request] {
+        &self.requests
+    }
+
+    /// The bytes of request `i`: its header and body.
+    pub(crate) fn request_bytes(&self, i: usize) -> &[u8] {
+        &self.frame[self.requests[i].range.clone()]
+    }
+}
+
+/// The part of [`dispatch_frame`] that needs no request to have run, and
+/// that the reader does in arrival order: the SMB1 bootstrap, decryption,
+/// splitting and the MessageId window. `Err(Some(reply))` is the SMB1
+/// reply; `Err(None)` is a frame refused with the disconnect requested.
+pub(crate) async fn prepare_frame<'a>(
+    server: &Arc<ServerState>,
+    conn: &Arc<Connection>,
+    frame: Cow<'a, [u8]>,
+) -> Result<PreparedFrame<'a>, Option<Outgoing>> {
     // SMB1 multi-protocol bootstrap (MS-SMB2 §3.3.5.3.1). The only SMB1 we
     // accept: a NEGOTIATE_REQUEST listing "SMB 2.???" or "SMB 2.002", as the
     // first request on the connection (3.3.5.3).
-    if is_smb1_negotiate(frame) {
+    if is_smb1_negotiate(&frame) {
         // Its MessageId counts as 0 (MS-SMB2 3.3.5.2.3).
         if conn.dialect.read().await.is_some() || !lock_credits(conn).consume(0, 1) {
             warn!("SMB1 NEGOTIATE is not the first request; closing connection");
             conn.request_disconnect();
-            return None;
+            return Err(None);
         }
-        let reply = handle_smb1_multi_protocol(server, conn, frame).await;
+        let reply = handle_smb1_multi_protocol(server, conn, &frame).await;
         if reply.is_none() {
             warn!("SMB1 NEGOTIATE without an SMB2 dialect; closing connection");
             conn.request_disconnect();
         }
-        return reply.map(Outgoing::plain);
+        return Err(reply.map(Outgoing::plain));
     }
-    let (frame, transform) = if is_transform(frame) {
-        match decrypt_frame(conn, frame).await {
+    let (frame, transform) = if is_transform(&frame) {
+        match decrypt_frame(conn, &frame).await {
             Ok((message, session_id, cipher)) => (Cow::Owned(message), Some((session_id, cipher))),
             Err(reason) => {
                 warn!(%reason, "encrypted message refused; closing connection");
                 conn.request_disconnect();
-                return None;
+                return Err(None);
             }
         }
     } else {
-        (Cow::Borrowed(frame), None)
+        (frame, None)
     };
     let dialect = *conn.dialect.read().await;
     let requests = match chain::split(&frame, dialect).and_then(|requests| match &transform {
@@ -344,7 +383,7 @@ pub(crate) async fn dispatch_frame(
         Err(reason) => {
             warn!(%reason, "malformed frame; closing connection");
             conn.request_disconnect();
-            return None;
+            return Err(None);
         }
     };
     if let Err(message_id) = consume_message_ids(conn, &requests, dialect) {
@@ -353,9 +392,27 @@ pub(crate) async fn dispatch_frame(
             "MessageId outside the window; closing connection"
         );
         conn.request_disconnect();
-        return None;
+        return Err(None);
     }
+    Ok(PreparedFrame {
+        frame,
+        transform,
+        requests,
+    })
+}
 
+/// Runs the requests of a prepared frame and builds the reply frame, or
+/// `None` if they elicit no response (CANCEL).
+pub(crate) async fn run_frame(
+    server: &Arc<ServerState>,
+    conn: &Arc<Connection>,
+    prepared: PreparedFrame<'_>,
+) -> Option<Outgoing> {
+    let PreparedFrame {
+        frame,
+        transform,
+        requests,
+    } = prepared;
     // A chain whose first request is marked related fails as a whole
     // (MS-SMB2 3.3.5.2.7.2).
     let chain_failure = (requests[0].header.flags & SMB2_FLAGS_RELATED_OPERATIONS != 0)

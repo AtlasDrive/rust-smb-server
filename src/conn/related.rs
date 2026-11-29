@@ -126,7 +126,7 @@ pub(crate) fn needs_tree(command: Command) -> bool {
 }
 
 /// Offset of the FileId in the request body of commands that carry one.
-fn file_id_body_offset(command: Command) -> Option<usize> {
+pub(crate) fn file_id_body_offset(command: Command) -> Option<usize> {
     match command {
         Command::Close
         | Command::Flush

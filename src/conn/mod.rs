@@ -2,6 +2,7 @@
 
 pub mod chain;
 pub mod credits;
+pub(crate) mod lanes;
 pub mod limits;
 pub mod listener;
 pub mod outbound;
