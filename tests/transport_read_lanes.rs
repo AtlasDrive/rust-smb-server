@@ -14,7 +14,7 @@ use std::time::Duration;
 use common::client::{Create, FILE_GENERIC_READ, FILE_OPEN, split_compound};
 use common::gated::{Gate, Rec, gated_share};
 use common::lease::{RWH, lease_ack_body, lease_reply, leased, parse_break, rqls_v1};
-use common::rpc::pipe_create;
+use common::rpc::{PTYPE_BIND_ACK, assert_pdu, pipe_create, srvsvc_bind};
 use common::transport::{
     ECHO_BODY, WAIT, anonymous_tree, assert_closed, assert_open, close_body, compound, flush_body,
     open_rw, read_body, read_response, settle, write_body,
@@ -492,6 +492,43 @@ async fn cancel_sent_with_a_pipe_read_ends_it() {
     .await;
     take_reply(&mut s, Command::Read, 8, STATUS_PENDING).await;
     take_reply(&mut s, Command::Read, 8, STATUS_CANCELLED).await;
+
+    gate.release_reads(1);
+    expect_abc(&mut s, 7).await;
+}
+
+/// A pipe READ sent right behind a WRITE joins the pipe's busy lane, and
+/// takes no permit there either: it is answered while a file READ holds the
+/// only one.
+#[tokio::test]
+async fn a_pipe_read_on_a_busy_lane_takes_no_permit() {
+    let (builder, _dir, gate) = gated_share(&[(HELD, b"abc")]);
+    let (addr, _handle) = start_server(builder.max_concurrent_reads(1)).await;
+    let (mut s, sid, tid) = anonymous_tree(addr).await;
+    let body = tree_connect_body(r"\\server\IPC$");
+    send(&mut s, &[msg(Command::TreeConnect, 4, sid, 0, &body)]).await;
+    let reply = take_reply(&mut s, Command::TreeConnect, 4, 0).await;
+    let ipc = reply.0.tree_id().expect("tree id");
+    let a = open_rw(&mut s, 5, sid, tid, HELD).await;
+    let body = pipe_create("srvsvc").body();
+    send(&mut s, &[msg(Command::Create, 6, sid, ipc, &body)]).await;
+    let reply = take_reply(&mut s, Command::Create, 6, 0).await;
+    let pipe = CreateResponse::parse(&reply.1[64..]).unwrap().file_id;
+    park_idle_read(&mut s, 7, sid, tid, a, &gate, &[]).await;
+
+    let bind = write_body(pipe, 0, &srvsvc_bind(1));
+    send(
+        &mut s,
+        &[
+            msg(Command::Write, 8, sid, ipc, &bind),
+            msg(Command::Read, 9, sid, ipc, &read_body(pipe, 4280)),
+        ],
+    )
+    .await;
+    take_reply(&mut s, Command::Write, 8, 0).await;
+    let reply = take_reply(&mut s, Command::Read, 9, 0).await;
+    let read = ReadResponse::parse(&reply.1[64..]).unwrap();
+    assert_pdu(&read.data, PTYPE_BIND_ACK);
 
     gate.release_reads(1);
     expect_abc(&mut s, 7).await;

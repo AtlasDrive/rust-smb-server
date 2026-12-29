@@ -110,8 +110,9 @@ async fn run_inline(
 /// rest run here. Each response goes to the writer. Returns between frames once
 /// the server shuts down; a frame that has started to arrive is still handled.
 /// The frames queued on lanes are answered within the I/O timeout, except
-/// file READs that have not started, which are dropped, also while a LOGOFF
-/// or TREE_DISCONNECT waits here for the lanes.
+/// file READs that have not started, which are dropped, also while the reader
+/// waits here for the lanes: for a NEGOTIATE, SESSION_SETUP, LOGOFF or
+/// TREE_DISCONNECT, or a compound that spans busy lanes.
 pub async fn reader_task(
     reader: ReadHalf<TcpStream>,
     server: Arc<ServerState>,
