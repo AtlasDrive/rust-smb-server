@@ -6,13 +6,18 @@
 mod common;
 
 use common::auth::*;
+use common::client::Create;
+use common::gated::gated_share;
+use common::transport::{ECHO_BODY, read_body};
 use common::{
-    anonymous_session_setup, build_header, negotiate_body, start_server, tree_connect_body,
+    anonymous_session_setup, build_header, framed, message, negotiate_body, read_frame,
+    smb2_signature, start_server, tree_connect_body,
 };
 use smb_server::ntstatus::STATUS_ACCESS_DENIED;
-use smb_server::wire::header::Command;
-use smb_server::wire::messages::NegotiateResponse;
+use smb_server::wire::header::{Command, SMB2_FLAGS_SIGNED, Smb2Header};
+use smb_server::wire::messages::{NegotiateResponse, ReadResponse};
 use smb_server::{Access, LocalFsBackend, Share, SmbServer, SmbServerBuilder};
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 
 fn builder(td: &tempfile::TempDir) -> SmbServerBuilder {
@@ -111,4 +116,75 @@ async fn anonymous_sessions_stay_unsigned() {
     let (mut s, _) = connect(builder(&td).require_signing(true), 0x0003).await;
     let sid = anonymous_session_setup(&mut s).await;
     assert_eq!(tree_connect_status(&mut s, 3, sid, "pub", None).await, 0);
+}
+
+/// Sends `body` as `command`, signed, without reading the response.
+async fn send_signed_no_wait(
+    s: &mut TcpStream,
+    command: Command,
+    mid: u64,
+    sid: u64,
+    tid: u32,
+    body: &[u8],
+    key: &[u8; 16],
+) {
+    let mut hdr = build_header(command, mid, sid, tid);
+    hdr.flags |= SMB2_FLAGS_SIGNED;
+    let mut msg = message(&hdr, body);
+    let sig = smb2_signature(&msg, key);
+    msg[48..64].copy_from_slice(&sig);
+    s.write_all(&framed(&msg)).await.expect("write");
+}
+
+/// Reads the next frame, checks that it is the signed, successful reply to
+/// `mid`, and returns it.
+async fn recv_signed(s: &mut TcpStream, mid: u64, key: &[u8; 16]) -> Vec<u8> {
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(s))
+        .await
+        .expect("response in time");
+    let (hdr, _) = Smb2Header::parse(&frame).expect("header");
+    assert_eq!(hdr.message_id, mid, "reply order");
+    assert_eq!(hdr.channel_sequence_status, 0, "status of {mid}");
+    assert_ne!(hdr.flags & SMB2_FLAGS_SIGNED, 0, "unsigned reply to {mid}");
+    assert_eq!(hdr.signature, smb2_signature(&frame, key), "signature");
+    frame
+}
+
+#[tokio::test]
+async fn signed_replies_may_pass_a_read() {
+    let (builder, _dir, gate) = gated_share(&[("held.bin", b"abc")]);
+    let builder = builder.user("alice", "password").require_signing(true);
+    let (mut s, _) = connect(builder, 0x0001).await;
+    let login = alice(&mut s, 0x01).await;
+    let (sid, key) = (login.session_id, login.key);
+    let hdr = build_header(Command::TreeConnect, 3, sid, 0);
+    let body = tree_connect_body(r"\\srv\share");
+    let frame = send(&mut s, hdr, &body, Some(&key)).await;
+    assert_eq!(status(&frame), 0, "TREE_CONNECT");
+    let tid = Smb2Header::parse(&frame)
+        .expect("header")
+        .0
+        .tree_id()
+        .expect("tree id");
+    let body = Create {
+        name: "held.bin",
+        ..Create::default()
+    }
+    .body();
+    send_signed_no_wait(&mut s, Command::Create, 4, sid, tid, &body, &key).await;
+    let file_id = created_file_id(&recv_signed(&mut s, 4, &key).await);
+
+    let body = read_body(file_id, 3);
+    send_signed_no_wait(&mut s, Command::Read, 5, sid, tid, &body, &key).await;
+    send_signed_no_wait(&mut s, Command::Echo, 6, sid, tid, &ECHO_BODY, &key).await;
+    // The ECHO is answered while the READ is parked: only the release below
+    // lets the READ end.
+    recv_signed(&mut s, 6, &key).await;
+
+    gate.release_reads(1);
+    let frame = recv_signed(&mut s, 5, &key).await;
+    assert_eq!(
+        ReadResponse::parse(&frame[64..]).expect("read").data,
+        b"abc"
+    );
 }

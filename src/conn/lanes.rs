@@ -1,11 +1,20 @@
-//! Per-file lanes: a WRITE runs on a lane of its file, beside the reader,
-//! so a slow backend write does not hold up the requests that follow it.
+//! Per-file lanes: a WRITE, or a standalone READ of a file, runs on a lane
+//! of its file, beside the reader, so a slow backend call does not hold up
+//! the requests that follow it. A READ of a named pipe is not sent to a lane
+//! of its own: it can wait without end for the pipe, and a CANCEL that
+//! follows it must find it waiting.
 //!
 //! A lane runs the frames queued on it one at a time, in arrival order. A
 //! frame that touches a file with frames queued joins that file's lane, so
 //! it cannot overtake them. Every other frame runs inline, as before. The
 //! reader prepares each frame (consuming its MessageIds) before it routes
 //! it, so MessageIds are used in arrival order whichever way it goes.
+//!
+//! At most `Limits::max_concurrent_reads` standalone file READs run at once on
+//! a connection. A lane waits for that permit, never the reader, and holds it
+//! until the READ's reply is in the writer queue. WRITEs and all other frames
+//! take none. A READ inside a compound takes none either, and a compound on a
+//! file with no busy lane runs inline.
 //!
 //! The lane key is the raw FileId of the request. Two handles of one file
 //! have different keys, so `route` does not order them. The handlers that
@@ -17,6 +26,10 @@
 //! taken, so WRITEs that arrive later do not starve the wait. It ends at the
 //! last of them that is not a standalone READ: a READ changes nothing, so no
 //! other handle waits for it.
+//!
+//! At shutdown a standalone file READ that has not started is dropped without
+//! a reply, since it changes nothing. A READ that is running, and every other
+//! queued frame, still runs.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -24,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Notify, RwLock, Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
@@ -32,6 +45,7 @@ use crate::conn::related::file_id_body_offset;
 use crate::conn::state::{Connection, Open};
 use crate::dispatch::{PreparedFrame, run_frame};
 use crate::files::{FileRef, LeaseId};
+use crate::handlers::shared::lookup_session_tree;
 use crate::path::{SmbPath, same_path};
 use crate::proto::header::{
     Command, SMB2_FLAGS_ASYNC_COMMAND, SMB2_FLAGS_RELATED_OPERATIONS, SMB2_HEADER_LEN,
@@ -42,9 +56,11 @@ use crate::server::{ServerState, ShareBindings};
 pub(crate) type LaneKey = [u8; 16];
 
 /// The longest a handler waits for another handle's lane. A lane holds at
-/// most the credit cap of WRITEs, so this is only reached when the backend
-/// is stuck; the request then goes on unordered, which is legal because
-/// the earlier WRITEs are still unanswered.
+/// most the credit cap of requests, so this is only reached when the backend
+/// is stuck, or when READs ahead of a WRITE or CLOSE are slow or wait for a
+/// permit; the request then goes on unordered, which is legal because what it
+/// did not wait for is still unanswered. A CREATE that gives up on a CLOSE
+/// behind a slow READ may then get a sharing violation.
 pub(crate) const MAX_LANE_WAIT: Duration = Duration::from_secs(4);
 
 tokio::task_local! {
@@ -60,15 +76,16 @@ pub(crate) fn lane_key(id: FileId) -> LaneKey {
     key
 }
 
-/// What the lane has queued and not yet answered.
+/// What the lane has queued and not yet answered. A READ dropped at teardown
+/// counts as answered.
 #[derive(Default)]
 pub(crate) struct LaneState {
     /// Frames queued or running.
     depth: AtomicUsize,
     /// Frames ever queued.
     queued: AtomicU64,
-    /// The `queued` count of the last frame that is not a standalone READ;
-    /// 0 when there is none.
+    /// The `queued` count of the last frame that is not a standalone file
+    /// READ; 0 when there is none.
     ordered: AtomicU64,
     /// Frames ever answered. A lane answers its frames in the order they
     /// were queued.
@@ -77,8 +94,25 @@ pub(crate) struct LaneState {
     idle: Notify,
 }
 
+impl LaneState {
+    /// Counts the frame the lane has just finished with.
+    fn count_answered(&self) {
+        self.answered.fetch_add(1, Ordering::SeqCst);
+        self.depth.fetch_sub(1, Ordering::SeqCst);
+        // A ticket can be done before the lane is idle.
+        self.idle.notify_waiters();
+    }
+}
+
+/// A frame waiting on a lane.
+struct Queued {
+    frame: PreparedFrame<'static>,
+    /// A standalone file READ, which needs a read permit to run.
+    is_read: bool,
+}
+
 struct Lane {
-    tx: UnboundedSender<PreparedFrame<'static>>,
+    tx: UnboundedSender<Queued>,
     state: Arc<LaneState>,
 }
 
@@ -260,10 +294,12 @@ pub(crate) enum Route {
 
 /// The lanes of one connection. Lives in its reader task, which joins them
 /// before it returns.
-#[derive(Default)]
 pub(crate) struct Lanes {
     map: HashMap<LaneKey, Lane>,
     tasks: JoinSet<()>,
+    /// Permits of the standalone file READs, shared by all lanes. Closed at
+    /// shutdown.
+    reads: Arc<Semaphore>,
 }
 
 /// The FileId of request `i`, if its command carries one and it is not the
@@ -287,21 +323,42 @@ fn file_ids(p: &PreparedFrame<'_>) -> Vec<LaneKey> {
         .collect()
 }
 
-/// True when `p` is one READ on its own: not compounded, related or async.
-fn is_standalone_read(p: &PreparedFrame<'_>) -> bool {
+/// True when `p` is one `command` request on its own: not compounded,
+/// related or async.
+fn is_standalone(p: &PreparedFrame<'_>, command: Command) -> bool {
     let first = &p.requests()[0].header;
     p.requests().len() == 1
-        && first.command == Command::Read
+        && first.command == command
         && first.flags & (SMB2_FLAGS_RELATED_OPERATIONS | SMB2_FLAGS_ASYNC_COMMAND) == 0
 }
 
+/// True when `p` is a standalone READ of a file: the reader asks once, and
+/// gives the answer to [`Lanes::route`] and [`Lanes::enqueue`]. A READ whose
+/// session or tree is not found counts as one.
+pub(crate) async fn is_file_read(conn: &Arc<Connection>, p: &PreparedFrame<'_>) -> bool {
+    if !is_standalone(p, Command::Read) {
+        return false;
+    }
+    match lookup_session_tree(conn, &p.requests()[0].header).await {
+        Ok(tree) => !tree.read().await.share.is_ipc,
+        Err(_) => true,
+    }
+}
+
 impl Lanes {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    /// Lanes that run at most `max_reads` standalone file READs at once; values
+    /// below 1 count as 1.
+    pub(crate) fn new(max_reads: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            tasks: JoinSet::new(),
+            reads: Arc::new(Semaphore::new(max_reads.clamp(1, Semaphore::MAX_PERMITS))),
+        }
     }
 
-    /// Decides where `p` runs. Lanes that have gone idle are dropped first.
-    pub(crate) fn route(&mut self, p: &PreparedFrame<'_>) -> Route {
+    /// Decides where `p` runs; `file_read` is what [`is_file_read`] said of
+    /// it. Lanes that have gone idle are dropped first.
+    pub(crate) fn route(&mut self, p: &PreparedFrame<'_>, file_read: bool) -> Route {
         self.map
             .retain(|_, lane| lane.state.depth.load(Ordering::SeqCst) != 0);
         while self.tasks.try_join_next().is_some() {}
@@ -325,10 +382,7 @@ impl Lanes {
             };
         }
 
-        let first = &p.requests()[0].header;
-        if p.requests().len() == 1
-            && first.command == Command::Write
-            && first.flags & (SMB2_FLAGS_RELATED_OPERATIONS | SMB2_FLAGS_ASYNC_COMMAND) == 0
+        if (file_read || is_standalone(p, Command::Write))
             && let Some(id) = request_file_id(p, 0)
         {
             return Route::Queue(id);
@@ -357,6 +411,7 @@ impl Lanes {
         &mut self,
         key: LaneKey,
         p: PreparedFrame<'static>,
+        file_read: bool,
         server: &Arc<ServerState>,
         conn: &Arc<Connection>,
     ) -> Result<(), ()> {
@@ -368,22 +423,35 @@ impl Lanes {
                 rx,
                 key,
                 Arc::clone(&state),
+                Arc::clone(&self.reads),
                 Arc::clone(server),
                 Arc::clone(conn),
             ));
             Lane { tx, state }
         });
         let number = lane.state.queued.fetch_add(1, Ordering::SeqCst) + 1;
-        if !is_standalone_read(&p) {
+        if !file_read {
             lane.state.ordered.store(number, Ordering::SeqCst);
         }
         lane.state.depth.fetch_add(1, Ordering::SeqCst);
-        lane.tx.send(p).map_err(|_| ())
+        let queued = Queued {
+            frame: p,
+            is_read: file_read,
+        };
+        lane.tx.send(queued).map_err(|_| ())
     }
 
-    /// Lets the queued frames finish, waiting up to `grace`, then aborts
-    /// what is left.
+    /// From now on the standalone file READs that have not started are
+    /// dropped.
+    pub(crate) fn drop_unstarted_reads(&self) {
+        self.reads.close();
+    }
+
+    /// Drops the READs that have not started, lets the other queued frames
+    /// and the running READs finish, waiting up to `grace`, then aborts what
+    /// is left.
     pub(crate) async fn shutdown(&mut self, grace: Duration) {
+        self.drop_unstarted_reads();
         self.map.clear();
         let tasks = &mut self.tasks;
         let drained =
@@ -395,7 +463,7 @@ impl Lanes {
     }
 }
 
-/// Waits until every lane of `states` has answered what it holds. Returns
+/// Waits until every lane of `states` is done with what it holds. Returns
 /// false when the connection was killed meanwhile.
 pub(crate) async fn wait_idle(states: &[Arc<LaneState>], conn: &Connection) -> bool {
     for state in states {
@@ -415,15 +483,37 @@ pub(crate) async fn wait_idle(states: &[Arc<LaneState>], conn: &Connection) -> b
     true
 }
 
+/// A permit to run a READ. `None` when the connection is shutting down or
+/// was killed, so the READ is not to run. A closed semaphore refuses even
+/// with permits free.
+async fn read_permit<'a>(reads: &'a Semaphore, conn: &Connection) -> Option<SemaphorePermit<'a>> {
+    tokio::select! {
+        biased;
+        _ = conn.outbound.killed() => None,
+        permit = reads.acquire() => permit.ok(),
+    }
+}
+
 /// Runs the frames queued on one lane, in order, and sends their replies.
 async fn lane_task(
-    mut rx: UnboundedReceiver<PreparedFrame<'static>>,
+    mut rx: UnboundedReceiver<Queued>,
     key: LaneKey,
     state: Arc<LaneState>,
+    reads: Arc<Semaphore>,
     server: Arc<ServerState>,
     conn: Arc<Connection>,
 ) {
-    while let Some(p) = rx.recv().await {
+    while let Some(Queued { frame: p, is_read }) = rx.recv().await {
+        let permit = if is_read {
+            let Some(permit) = read_permit(&reads, &conn).await else {
+                // Dropped unanswered; what is queued behind it still runs.
+                state.count_answered();
+                continue;
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let out = CURRENT_LANE.scope(key, run_frame(&server, &conn, p)).await;
         if conn.disconnect_requested() {
             conn.outbound.kill();
@@ -441,10 +531,9 @@ async fn lane_task(
                     .spawn(continuation.run(Arc::clone(&server), Arc::clone(&conn)));
             }
         }
-        state.answered.fetch_add(1, Ordering::SeqCst);
-        state.depth.fetch_sub(1, Ordering::SeqCst);
-        // A ticket can be done before the lane is idle.
-        state.idle.notify_waiters();
+        // Held until the reply is in the writer queue.
+        drop(permit);
+        state.count_answered();
     }
     // Whatever is still queued will not run: let waiters go.
     state.depth.store(0, Ordering::SeqCst);

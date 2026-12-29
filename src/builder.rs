@@ -515,6 +515,17 @@ impl SmbServerBuilder {
         self
     }
 
+    /// Most file READs running at once on one connection. A READ beyond it
+    /// waits for any running READ of the connection to end, while the
+    /// connection's other requests go on; that wait is not part of the READ's
+    /// own time. The READs of one file handle run one at a time in any case. A
+    /// READ of a named pipe, or one sent in a compound, is not counted. Values
+    /// below 1 count as 1. Defaults to 4.
+    pub fn max_concurrent_reads(mut self, reads: usize) -> Self {
+        self.limits.max_concurrent_reads = reads;
+        self
+    }
+
     /// Time a new connection has to establish a session, and each
     /// SESSION_SETUP exchange has to finish. A connection still without a
     /// session at the deadline is closed, and an unfinished exchange is

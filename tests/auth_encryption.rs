@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use common::auth::*;
 use common::client::{Create, FILE_OVERWRITE_IF, local, write_request};
 use common::crypto::*;
+use common::gated::gated_share;
 use common::transport::{ECHO_BODY, compound, read_body};
 use common::{
     anonymous_session_setup, build_header, framed, message, negotiate_body, read_frame,
@@ -652,4 +653,66 @@ async fn consecutive_responses_use_different_nonces() {
     for pair in nonces.windows(2) {
         assert_ne!(pair[0], pair[1]);
     }
+}
+
+/// Reads the next frame, checks that it decrypts to the successful reply to
+/// `mid`, and returns the plaintext.
+async fn recv_encrypted(sess: &mut EncryptedSession, mid: u64) -> Vec<u8> {
+    let frame = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_frame(&mut sess.stream),
+    )
+    .await
+    .expect("response in time");
+    assert!(is_transform(&frame), "response is not encrypted");
+    let plain = sess.open(&frame).expect("response decrypts");
+    let (hdr, _) = Smb2Header::parse(&plain).expect("header");
+    assert_eq!(hdr.message_id, mid, "reply order");
+    assert_eq!(
+        hdr.channel_sequence_status, STATUS_SUCCESS,
+        "status of {mid}"
+    );
+    plain
+}
+
+#[tokio::test]
+async fn encrypted_replies_may_pass_a_read() {
+    let (builder, _dir, gate) = gated_share(&[("held.bin", b"abc")]);
+    let addr = serve(builder.user(USER, PASSWORD)).await;
+    let mut sess = EncryptedSession::smb311(addr, &[Cipher::Aes128Gcm], USER, PASSWORD).await;
+    assert_eq!(
+        status(&sess.tree_connect(&path("share")).await),
+        STATUS_SUCCESS
+    );
+    let body = Create {
+        name: "held.bin",
+        ..Create::default()
+    }
+    .body();
+    let resp = sess.send_encrypted(Command::Create, &body).await;
+    let file_id = created_file_id(&resp);
+
+    let mut mids = Vec::new();
+    for (command, body) in [
+        (Command::Read, read_body(file_id, 3)),
+        (Command::Echo, ECHO_BODY.to_vec()),
+    ] {
+        let hdr = sess.header(command);
+        mids.push(hdr.message_id);
+        let sealed = sess.seal(&message(&hdr, &body));
+        sess.stream
+            .write_all(&framed(&sealed))
+            .await
+            .expect("write");
+    }
+    // The ECHO is answered while the READ is parked: only the release below
+    // lets the READ end.
+    recv_encrypted(&mut sess, mids[1]).await;
+
+    gate.release_reads(1);
+    let plain = recv_encrypted(&mut sess, mids[0]).await;
+    assert_eq!(
+        ReadResponse::parse(&plain[64..]).expect("read").data,
+        b"abc"
+    );
 }

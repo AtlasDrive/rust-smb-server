@@ -67,6 +67,9 @@ pub struct Limits {
     /// Most credits a client holds at once. Also bounds the requests that
     /// can follow one that takes a long time to answer.
     pub max_credits: u64,
+    /// Most standalone file READs running at once on one connection. Values below
+    /// 1 count as 1.
+    pub max_concurrent_reads: usize,
 }
 
 impl Default for Limits {
@@ -80,6 +83,7 @@ impl Default for Limits {
             durable_handle_timeout: crate::files::DEFAULT_DURABLE_HANDLE_TIMEOUT,
             max_disconnected_opens: crate::files::DEFAULT_MAX_DISCONNECTED_OPENS,
             max_credits: crate::conn::credits::DEFAULT_MAX_CREDITS,
+            max_concurrent_reads: 4,
         }
     }
 }
