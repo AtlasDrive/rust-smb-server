@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use crate::proto::framing::{FRAME_HEADER_LEN, decode_frame_header};
 use tokio::io::{AsyncReadExt, ReadHalf};
@@ -16,7 +17,7 @@ use tracing::{debug, error, info};
 use crate::conn::lanes::{Lanes, Route, wait_idle};
 use crate::conn::limits::max_request_frame;
 use crate::conn::state::Connection;
-use crate::dispatch::{prepare_frame, run_frame};
+use crate::dispatch::{Outgoing, PreparedFrame, prepare_frame, run_frame};
 use crate::server::ServerState;
 
 /// Reads the rest of a frame whose first `filled` prefix bytes are already
@@ -71,6 +72,36 @@ async fn has_open_files(conn: &Connection) -> bool {
         }
     }
     false
+}
+
+/// An inline request that runs longer than this is logged.
+const SLOW_INLINE: Duration = Duration::from_millis(500);
+
+/// Runs `p` in the reader, and logs it when it held the reader for long.
+async fn run_inline(
+    server: &Arc<ServerState>,
+    conn: &Arc<Connection>,
+    p: PreparedFrame<'_>,
+) -> Option<Outgoing> {
+    // Copied before the frame is consumed, without allocating. Compounds are
+    // short; `requests` tells when some are not listed.
+    let mut commands = [None; 8];
+    for (slot, request) in commands.iter_mut().zip(p.requests()) {
+        *slot = Some(request.header.command);
+    }
+    let requests = p.requests().len();
+    let started = Instant::now();
+    let out = run_frame(server, conn, p).await;
+    let elapsed = started.elapsed();
+    if elapsed > SLOW_INLINE {
+        info!(
+            commands = ?commands.iter().flatten().collect::<Vec<_>>(),
+            requests,
+            elapsed_ms = elapsed.as_millis() as u64,
+            "inline request held the reader"
+        );
+    }
+    out
 }
 
 /// Read frames and prepare them one at a time, in arrival order, so their
@@ -185,9 +216,9 @@ async fn read_loop(
                         debug!("connection killed while lanes drained; reader exiting");
                         return Ok(());
                     }
-                    run_frame(server, conn, prepared).await
+                    run_inline(server, conn, prepared).await
                 }
-                Route::Inline => run_frame(server, conn, prepared).await,
+                Route::Inline => run_inline(server, conn, prepared).await,
             },
             Err(reply) => reply,
         };
