@@ -1,5 +1,6 @@
-//! A backend whose writes to files named `slow*` wait for a permit, so a
-//! test decides when they finish and sees the order the handles were used.
+//! A backend whose writes to files named `slow*` and reads of files whose
+//! name contains `held` wait for a permit, each on permits of their own, so
+//! a test decides when they finish and sees the order the handles were used.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,7 @@ use smb_server::{
 use tempfile::TempDir;
 use tokio::sync::Semaphore;
 
-/// How long a parked write waits for a permit before the test fails.
+/// How long a parked write or read waits for a permit before the test fails.
 const PARK_LIMIT: Duration = Duration::from_secs(30);
 
 /// One backend call a test checks the order of.
@@ -27,12 +28,16 @@ pub enum Rec {
     Close(String),
     /// A write dropped before it returned (aborted while parked or running).
     Cut(String),
+    Read(String),
 }
 
-/// Permits for the parked writes and the log of what the backend saw.
+/// Permits for the parked writes and reads, and the log of what the backend
+/// saw.
 pub struct Gate {
     permits: Semaphore,
     arrived: AtomicUsize,
+    read_permits: Semaphore,
+    reads_arrived: AtomicUsize,
     log: Mutex<Vec<Rec>>,
 }
 
@@ -41,6 +46,8 @@ impl Gate {
         Self {
             permits: Semaphore::new(0),
             arrived: AtomicUsize::new(0),
+            read_permits: Semaphore::new(0),
+            reads_arrived: AtomicUsize::new(0),
             log: Mutex::new(Vec::new()),
         }
     }
@@ -55,7 +62,18 @@ impl Gate {
         self.arrived.load(Ordering::SeqCst)
     }
 
-    /// The calls seen so far, in order. A `Write` is logged when it returns.
+    /// Lets `n` parked reads finish.
+    pub fn release_reads(&self, n: usize) {
+        self.read_permits.add_permits(n);
+    }
+
+    /// How many reads of `*held*` files have started, parked or not.
+    pub fn reads_arrived(&self) -> usize {
+        self.reads_arrived.load(Ordering::SeqCst)
+    }
+
+    /// The calls seen so far, in order. A `Write` or `Read` is logged when it
+    /// returns.
     pub fn log(&self) -> Vec<Rec> {
         self.log.lock().unwrap().clone()
     }
@@ -112,11 +130,16 @@ impl GatedHandle {
             return;
         }
         self.gate.arrived.fetch_add(1, Ordering::SeqCst);
-        let permit = tokio::time::timeout(PARK_LIMIT, self.gate.permits.acquire())
-            .await
-            .expect("a parked write was never released")
-            .expect("gate closed");
-        permit.forget();
+        take(&self.gate.permits, "a parked write was never released").await;
+    }
+
+    /// Parks a read of a `*held*` file until the test releases a permit.
+    async fn park_read(&self) {
+        if !self.name.contains("held") {
+            return;
+        }
+        self.gate.reads_arrived.fetch_add(1, Ordering::SeqCst);
+        take(&self.gate.read_permits, "a parked read was never released").await;
     }
 
     /// Records a `Cut` if dropped before [`CutGuard::disarm`].
@@ -134,6 +157,15 @@ impl GatedHandle {
             offset,
         });
     }
+}
+
+/// Uses up one permit of `permits`.
+async fn take(permits: &Semaphore, never: &str) {
+    let permit = tokio::time::timeout(PARK_LIMIT, permits.acquire())
+        .await
+        .expect(never)
+        .expect("gate closed");
+    permit.forget();
 }
 
 /// Notes a write that was dropped before it returned.
@@ -160,7 +192,10 @@ impl Drop for CutGuard {
 #[async_trait]
 impl Handle for GatedHandle {
     async fn read(&self, offset: u64, len: u32) -> SmbResult<Bytes> {
-        self.inner.read(offset, len).await
+        self.park_read().await;
+        let read = self.inner.read(offset, len).await;
+        self.gate.record(Rec::Read(self.name.clone()));
+        read
     }
 
     async fn write(&self, offset: u64, data: &[u8]) -> SmbResult<u32> {

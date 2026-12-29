@@ -13,8 +13,10 @@
 //! resolves to a file with a busy lane, and a rename or delete SET_INFO,
 //! take a [`Ticket`] on each such lane and wait for it ([`wait_turn`]) off
 //! the reader. So does a lease break acknowledgment, for the lanes of the
-//! opens under its lease key. A ticket covers the frames queued when it was taken, so
-//! WRITEs that arrive later do not starve the wait.
+//! opens under its lease key. A ticket covers the frames queued when it was
+//! taken, up to the last one that is not a standalone READ: a READ changes
+//! nothing, so no other handle waits for it, and WRITEs that arrive later do
+//! not starve the wait.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -65,6 +67,9 @@ pub(crate) struct LaneState {
     depth: AtomicUsize,
     /// Frames ever queued.
     queued: AtomicU64,
+    /// The `queued` count of the last frame that is not a standalone READ;
+    /// 0 when there is none.
+    ordered: AtomicU64,
     /// Frames ever answered. A lane answers its frames in the order they
     /// were queued.
     answered: AtomicU64,
@@ -77,7 +82,8 @@ struct Lane {
     state: Arc<LaneState>,
 }
 
-/// The frames a lane had queued at some moment.
+/// The frames a lane had queued at some moment, up to the last one that is
+/// not a standalone READ.
 #[derive(Clone)]
 pub(crate) struct Ticket {
     state: Arc<LaneState>,
@@ -108,19 +114,24 @@ impl LaneRegistry {
 
     /// Tickets on every busy lane but `own` and the lane the calling frame
     /// runs on, which orders the caller already (waiting for it would be
-    /// waiting for itself).
+    /// waiting for itself). A lane with only standalone READs left to answer
+    /// is not busy here.
     pub(crate) fn busy(&self, own: Option<LaneKey>) -> Vec<(LaneKey, Ticket)> {
         let current = CURRENT_LANE.try_with(|k| *k).ok();
         let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         map.iter()
             .filter(|(key, _)| Some(**key) != own && Some(**key) != current)
             .filter(|(_, state)| state.depth.load(Ordering::SeqCst) != 0)
-            .map(|(key, state)| {
+            .filter_map(|(key, state)| {
+                let upto = state.ordered.load(Ordering::SeqCst);
+                if state.answered.load(Ordering::SeqCst) >= upto {
+                    return None;
+                }
                 let ticket = Ticket {
                     state: Arc::clone(state),
-                    upto: state.queued.load(Ordering::SeqCst),
+                    upto,
                 };
-                (*key, ticket)
+                Some((*key, ticket))
             })
             .collect()
     }
@@ -276,6 +287,14 @@ fn file_ids(p: &PreparedFrame<'_>) -> Vec<LaneKey> {
         .collect()
 }
 
+/// True when `p` is one READ on its own: not compounded, related or async.
+fn is_standalone_read(p: &PreparedFrame<'_>) -> bool {
+    let first = &p.requests()[0].header;
+    p.requests().len() == 1
+        && first.command == Command::Read
+        && first.flags & (SMB2_FLAGS_RELATED_OPERATIONS | SMB2_FLAGS_ASYNC_COMMAND) == 0
+}
+
 impl Lanes {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -354,7 +373,10 @@ impl Lanes {
             ));
             Lane { tx, state }
         });
-        lane.state.queued.fetch_add(1, Ordering::SeqCst);
+        let number = lane.state.queued.fetch_add(1, Ordering::SeqCst) + 1;
+        if !is_standalone_read(&p) {
+            lane.state.ordered.store(number, Ordering::SeqCst);
+        }
         lane.state.depth.fetch_add(1, Ordering::SeqCst);
         lane.tx.send(p).map_err(|_| ())
     }
