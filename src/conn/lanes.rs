@@ -23,9 +23,9 @@
 //! take a [`Ticket`] on each such lane and wait for it ([`wait_turn`]) off
 //! the reader. So does a lease break acknowledgment, for the lanes of the
 //! opens under its lease key. A ticket covers the frames queued when it was
-//! taken, up to the last one that is not a standalone READ: a READ changes
-//! nothing, so no other handle waits for it, and WRITEs that arrive later do
-//! not starve the wait.
+//! taken, so WRITEs that arrive later do not starve the wait. It ends at the
+//! last of them that is not a standalone READ: a READ changes nothing, so no
+//! other handle waits for it.
 //!
 //! At shutdown a standalone file READ that has not started is dropped without
 //! a reply, since it changes nothing. A READ that is running, and every other

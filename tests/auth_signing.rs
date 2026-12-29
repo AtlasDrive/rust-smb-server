@@ -183,5 +183,8 @@ async fn signed_replies_may_pass_a_read() {
 
     gate.release_reads(1);
     let frame = recv_signed(&mut s, 5, &key).await;
-    assert_eq!(ReadResponse::parse(&frame[64..]).expect("read").data, b"abc");
+    assert_eq!(
+        ReadResponse::parse(&frame[64..]).expect("read").data,
+        b"abc"
+    );
 }

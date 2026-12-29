@@ -668,7 +668,10 @@ async fn recv_encrypted(sess: &mut EncryptedSession, mid: u64) -> Vec<u8> {
     let plain = sess.open(&frame).expect("response decrypts");
     let (hdr, _) = Smb2Header::parse(&plain).expect("header");
     assert_eq!(hdr.message_id, mid, "reply order");
-    assert_eq!(hdr.channel_sequence_status, STATUS_SUCCESS, "status of {mid}");
+    assert_eq!(
+        hdr.channel_sequence_status, STATUS_SUCCESS,
+        "status of {mid}"
+    );
     plain
 }
 
@@ -676,8 +679,7 @@ async fn recv_encrypted(sess: &mut EncryptedSession, mid: u64) -> Vec<u8> {
 async fn encrypted_replies_may_pass_a_read() {
     let (builder, _dir, gate) = gated_share(&[("held.bin", b"abc")]);
     let addr = serve(builder.user(USER, PASSWORD)).await;
-    let mut sess =
-        EncryptedSession::smb311(addr, &[Cipher::Aes128Gcm], USER, PASSWORD).await;
+    let mut sess = EncryptedSession::smb311(addr, &[Cipher::Aes128Gcm], USER, PASSWORD).await;
     assert_eq!(
         status(&sess.tree_connect(&path("share")).await),
         STATUS_SUCCESS
@@ -709,5 +711,8 @@ async fn encrypted_replies_may_pass_a_read() {
 
     gate.release_reads(1);
     let plain = recv_encrypted(&mut sess, mids[0]).await;
-    assert_eq!(ReadResponse::parse(&plain[64..]).expect("read").data, b"abc");
+    assert_eq!(
+        ReadResponse::parse(&plain[64..]).expect("read").data,
+        b"abc"
+    );
 }
