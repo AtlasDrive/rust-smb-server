@@ -118,8 +118,8 @@ pub struct Connection {
     /// a copy copies a piece, empties its target or flushes it.
     pub(crate) copy_turn: Semaphore,
 
-    /// The lanes with WRITEs queued, for the handlers that order a request
-    /// behind another handle's writes.
+    /// The lanes with requests queued, for the handlers that order a request
+    /// behind another handle's lane.
     pub(crate) lanes: crate::conn::lanes::LaneRegistry,
 }
 

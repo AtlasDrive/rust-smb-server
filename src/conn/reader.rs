@@ -1,6 +1,6 @@
 //! Per-connection frame reader: pulls bytes off the socket, frames them,
-//! hands each frame to the dispatcher or, for a WRITE, to the lane of its
-//! file.
+//! hands each frame to the dispatcher or, for a WRITE or a standalone file
+//! READ, to the lane of its file.
 
 use std::borrow::Cow;
 use std::io;
@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tracing::{debug, error, info};
 
-use crate::conn::lanes::{Lanes, Route, wait_idle};
+use crate::conn::lanes::{Lanes, Route, is_file_read, wait_idle};
 use crate::conn::limits::max_request_frame;
 use crate::conn::state::Connection;
 use crate::dispatch::{Outgoing, PreparedFrame, prepare_frame, run_frame};
@@ -105,18 +105,20 @@ async fn run_inline(
 }
 
 /// Read frames and prepare them one at a time, in arrival order, so their
-/// MessageIds are used in order. A WRITE, and any frame that touches a file
-/// with frames queued, runs on that file's lane; the rest run here. Each
-/// response goes to the writer. Returns between frames once the server
-/// shuts down; a frame that has started to arrive is still answered, and
-/// so are the frames queued on lanes, within the I/O timeout.
+/// MessageIds are used in order. A WRITE, a standalone file READ, and any
+/// frame that touches a file with frames queued, runs on that file's lane; the
+/// rest run here. Each response goes to the writer. Returns between frames once
+/// the server shuts down; a frame that has started to arrive is still handled.
+/// The frames queued on lanes are answered within the I/O timeout, except
+/// file READs that have not started, which are dropped, also while a LOGOFF
+/// or TREE_DISCONNECT waits here for the lanes.
 pub async fn reader_task(
     reader: ReadHalf<TcpStream>,
     server: Arc<ServerState>,
     conn: Arc<Connection>,
     tx: crate::conn::writer::ResponseQueue,
 ) -> io::Result<()> {
-    let mut lanes = Lanes::new();
+    let mut lanes = Lanes::new(server.config.limits.max_concurrent_reads);
     let result = read_loop(reader, &server, &conn, &tx, &mut lanes).await;
     lanes.shutdown(server.config.limits.io_timeout).await;
     result
@@ -202,24 +204,42 @@ async fn read_loop(
         };
         let mut queued = false;
         let response = match prepare_frame(server, conn, Cow::Owned(frame)).await {
-            Ok(prepared) => match lanes.route(&prepared) {
-                Route::Queue(key) => {
-                    if lanes.enqueue(key, prepared, server, conn).is_err() {
-                        debug!("lane closed; reader exiting");
-                        return Ok(());
+            Ok(prepared) => {
+                let file_read = is_file_read(conn, &prepared).await;
+                match lanes.route(&prepared, file_read) {
+                    Route::Queue(key) => {
+                        if lanes
+                            .enqueue(key, prepared, file_read, server, conn)
+                            .is_err()
+                        {
+                            debug!("lane closed; reader exiting");
+                            return Ok(());
+                        }
+                        queued = true;
+                        None
                     }
-                    queued = true;
-                    None
-                }
-                Route::WaitThenInline(states) => {
-                    if !wait_idle(&states, conn).await {
-                        debug!("connection killed while lanes drained; reader exiting");
-                        return Ok(());
+                    Route::WaitThenInline(states) => {
+                        let idle = wait_idle(&states, conn);
+                        tokio::pin!(idle);
+                        // `stopped` was enabled before the flag was checked,
+                        // so a shutdown since then is seen here.
+                        let drained = tokio::select! {
+                            biased;
+                            _ = &mut stopped => {
+                                lanes.drop_unstarted_reads();
+                                idle.await
+                            }
+                            drained = &mut idle => drained,
+                        };
+                        if !drained {
+                            debug!("connection killed while lanes drained; reader exiting");
+                            return Ok(());
+                        }
+                        run_inline(server, conn, prepared).await
                     }
-                    run_inline(server, conn, prepared).await
+                    Route::Inline => run_inline(server, conn, prepared).await,
                 }
-                Route::Inline => run_inline(server, conn, prepared).await,
-            },
+            }
             Err(reply) => reply,
         };
         if !queued && conn.disconnect_requested() {
