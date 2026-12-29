@@ -14,9 +14,9 @@
 //! take a [`Ticket`] on each such lane and wait for it ([`wait_turn`]) off
 //! the reader. So does a lease break acknowledgment, for the lanes of the
 //! opens under its lease key. A ticket covers the frames queued when it was
-//! taken, up to the last one that is not a standalone READ: a READ changes
-//! nothing, so no other handle waits for it, and WRITEs that arrive later do
-//! not starve the wait.
+//! taken, so WRITEs that arrive later do not starve the wait. It ends at the
+//! last of them that is not a standalone READ: a READ changes nothing, so no
+//! other handle waits for it.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
